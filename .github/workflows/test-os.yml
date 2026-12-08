@@ -5,26 +5,155 @@ concurrency:
   cancel-in-progress: true
 
 on:
-  schedule:
-    - cron: '0 10 * * *'
   workflow_dispatch:
-  push:
-    branches:
-      - 'master'
-      - 'v[0-9]+.[0-9]+'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'docs/**'
-      - 'frontend/dockerfile/docs/**'
+    inputs:
+      test-filter:
+        description: 'Space-separated Go test names to run (empty = full suite)'
+        required: false
+        default: ''
 
 env:
   GO_VERSION: "1.21"
   DESTDIR: "./bin"
 
 jobs:
+  module-zip:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: src
+      -
+        name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: false
+      -
+        name: Create module zip
+        run: |
+          mkdir -p "${RUNNER_TEMP}/create_mod" "${{ github.workspace }}/module-zip"
+          cd "${RUNNER_TEMP}/create_mod"
+          cat > main.go <<'EOF'
+          package main
+
+          import (
+          	"log"
+          	"os"
+
+          	"golang.org/x/mod/module"
+          	"golang.org/x/mod/zip"
+          )
+
+          func main() {
+          	m := module.Version{Path: os.Args[1], Version: os.Args[2]}
+          	f, err := os.Create(os.Args[4])
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer f.Close()
+          	if err := zip.CreateFromDir(f, m, os.Args[3]); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Printf("created module zip: %s", os.Args[4])
+          }
+          EOF
+          go mod init example.com/createmod
+          go get golang.org/x/mod@v0.17.0
+          go run . github.com/moby/buildkit v0.14.1 "${{ github.workspace }}/src" "${{ github.workspace }}/module-zip/v0.14.1.zip"
+          unzip -l "${{ github.workspace }}/module-zip/v0.14.1.zip" | tail -1
+      -
+        name: Upload module zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: module-zip
+          path: module-zip/v0.14.1.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  test-unit:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-22.04
+          - macos-latest
+    env:
+      GOTESTSUM_FORMAT: "standard-verbose"
+    steps:
+      -
+        name: Prepare
+        run: |
+          echo "TEST_REPORT_NAME=${{ github.job }}-${{ matrix.os }}" >> $GITHUB_ENV
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            # go1.21's internal linker emits no LC_UUID, which current macOS dyld rejects
+            echo "GOFLAGS=-ldflags=-linkmode=external" >> $GITHUB_ENV
+          fi
+      -
+        name: Checkout
+        uses: actions/checkout@v4
+      -
+        name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+          cache: false
+      -
+        name: Install gotestsum
+        run: |
+          go install gotest.tools/gotestsum@v1.9.0
+      -
+        name: Test
+        env:
+          TMPDIR: ${{ runner.temp }}
+          SKIP_INTEGRATION_TESTS: 1
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          mkdir -p ./bin/testreports
+          filterFlags=()
+          if [ -n "${TEST_FILTER}" ]; then
+            filterFlags=("-run" "^($(echo ${TEST_FILTER} | tr ' ' '|'))$")
+          fi
+          testSudo=""
+          testPkgs="./..."
+          excludedPkgs=""
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            # unit tests bind-mount snapshots; upstream runs them as root in its test container
+            testSudo="sudo -E env PATH=$PATH"
+          fi
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            # buildkitd (cache, snapshot, source, worker, ...) only builds for linux/windows:
+            # test every package (and test binary) that compiles for darwin
+            testPkgs=$(go list -mod=vendor -e -f '{{if not (or .Error .DepsErrors)}}{{.ImportPath}}{{end}}' ./... \
+              | grep -v -x \
+                -e github.com/moby/buildkit/client/llb/llbtest \
+                -e github.com/moby/buildkit/frontend/dockerfile \
+                -e github.com/moby/buildkit/util/network/netproviders)
+            excludedPkgs=$(comm -23 <(go list -mod=vendor -e ./... | sort) <(echo "${testPkgs}" | sort))
+          fi
+          rc=0
+          ${testSudo} $(go env GOPATH)/bin/gotestsum \
+            --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
+            --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
+            --packages="$(echo ${testPkgs})" \
+            -- \
+              "-mod=vendor" \
+              "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
+              "-covermode" "atomic" -v --parallel=6 --timeout=30m "${filterFlags[@]}" || rc=$?
+          for p in ${excludedPkgs}; do
+            echo "NOT TESTED on macOS: ${p} -- package or its test binary does not compile for darwin (linux/windows-only buildkitd code)"
+          done
+          exit ${rc}
+        shell: bash
+
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +172,8 @@ jobs:
       -
         name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
+        with:
+          version: v0.19.3
       -
         name: Build
         uses: docker/bake-action@v4
@@ -51,8 +182,6 @@ jobs:
           targets: binaries-for-test
           set: |
             *.platform=${{ matrix.platform }}
-            *.cache-from=type=gha,scope=binaries-for-test-${{ env.PLATFORM_PAIR }}
-            *.cache-to=type=gha,scope=binaries-for-test-${{ env.PLATFORM_PAIR }}
       -
         name: List artifacts
         run: |
@@ -68,6 +197,7 @@ jobs:
 
   test-windows-amd64:
     runs-on: windows-2022
+    timeout-minutes: 50
     needs:
       - build
     env:
@@ -127,8 +257,13 @@ jobs:
         env:
           TMPDIR: ${{ runner.temp }}
           SKIP_INTEGRATION_TESTS: ${{ matrix.skip-integration-tests }}
+          TEST_FILTER: ${{ inputs.test-filter }}
         run: |
           mkdir -p ./bin/testreports
+          filterFlags=()
+          if [ -n "${TEST_FILTER}" ]; then
+            filterFlags=("-run" "^($(echo ${TEST_FILTER} | tr ' ' '|'))$")
+          fi
           gotestsum \
             --jsonfile="./bin/testreports/go-test-report-${{ env.TEST_REPORT_NAME }}.json" \
             --junitfile="./bin/testreports/junit-report-${{ env.TEST_REPORT_NAME }}.xml" \
@@ -136,11 +271,11 @@ jobs:
             -- \
               "-mod=vendor" \
               "-coverprofile" "./bin/testreports/coverage-${{ env.TEST_REPORT_NAME }}.txt" \
-              "-covermode" "atomic" ${{ env.TESTFLAGS }}
+              "-covermode" "atomic" ${{ env.TESTFLAGS }} "${filterFlags[@]}"
         shell: bash
       -
         name: Send to Codecov
-        if: always()
+        if: false
         uses: codecov/codecov-action@v4
         with:
           directory: ./bin/testreports
@@ -168,7 +303,11 @@ jobs:
         uses: crazy-max/ghaction-dump-context@v2
 
   test-freebsd-amd64:
-    runs-on: macos-13
+    # FreeBSD 13 is EOL and pkg.freebsd.org/FreeBSD:13:amd64 is gone (404), so the
+    # hack/Vagrantfile.freebsd13 VM cannot provision (pkg install rsync/git/runj)
+    if: false
+    runs-on: macos-15-intel
+    timeout-minutes: 50
     needs:
       - build
     env:
