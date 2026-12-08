@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -185,6 +186,89 @@ func TestHTTPDefaultName(t *testing.T) {
 
 	ref.Release(context.TODO())
 	ref = nil
+}
+
+func TestHTTPFilenameTraversal(t *testing.T) {
+	t.Parallel()
+	ctx := context.TODO()
+
+	hs, err := newHTTPSource(t)
+	require.NoError(t, err)
+
+	resp := httpserver.Response{
+		Etag:    identity.NewID(),
+		Content: []byte("content1"),
+	}
+	server := httpserver.NewTestServer(map[string]httpserver.Response{
+		"/foo": resp,
+	})
+	defer server.Close()
+
+	name := "escape" + identity.NewID()
+	id := &HTTPIdentifier{URL: server.URL + "/foo", Filename: "../../" + name}
+
+	h, err := hs.Resolve(ctx, id, nil, nil)
+	require.NoError(t, err)
+
+	_, _, _, _, err = h.CacheKey(ctx, nil, 0)
+	require.NoError(t, err)
+
+	ref, err := h.Snapshot(ctx, nil)
+	require.NoError(t, err)
+	defer func() {
+		if ref != nil {
+			ref.Release(context.TODO())
+			ref = nil
+		}
+	}()
+
+	// the file must be written inside the snapshot, not in one of its parent directories
+	dt, err := readFile(ctx, ref, name)
+	require.NoError(t, err)
+	require.Equal(t, dt, []byte("content1"))
+
+	ref.Release(context.TODO())
+	ref = nil
+}
+
+func TestGetFileNameTraversal(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	withDisposition := func(v string) *http.Response {
+		return &http.Response{Header: http.Header{"Content-Disposition": []string{v}}}
+	}
+
+	tests := []struct {
+		name           string
+		url            string
+		manualFilename string
+		resp           *http.Response
+	}{
+		{name: "manual_traversal", url: "http://example.com/foo", manualFilename: "../../escape"},
+		{name: "manual_nested_traversal", url: "http://example.com/foo", manualFilename: "a/../../escape"},
+		{name: "manual_dot_dot", url: "http://example.com/foo", manualFilename: ".."},
+		{name: "manual_absolute", url: "http://example.com/foo", manualFilename: "/tmp/escape"},
+		{name: "manual_windows_traversal", url: "http://example.com/foo", manualFilename: "..\\..\\escape"},
+		{name: "disposition_traversal", url: "http://example.com/foo", resp: withDisposition(`attachment; filename="../../escape"`)},
+		{name: "disposition_dot_dot", url: "http://example.com/foo", resp: withDisposition(`attachment; filename=".."`)},
+		{name: "disposition_windows_traversal", url: "http://example.com/foo", resp: withDisposition(`attachment; filename="..\\..\\escape"`)},
+		{name: "url_dot_dot", url: "http://example.com/a/..%2F.."},
+		{name: "url_windows_traversal", url: "http://example.com/..%5C..%5Cescape"},
+	}
+
+	for _, tc := range tests {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			name := getFileName(tc.url, tc.manualFilename, tc.resp)
+			require.NotEmpty(t, name)
+			require.NotEqual(t, ".", name)
+			require.NotEqual(t, "..", name)
+			require.Equal(t, filepath.Base(name), name)
+			require.Equal(t, root, filepath.Dir(filepath.Join(root, name)))
+		})
+	}
 }
 
 func TestHTTPInvalidURL(t *testing.T) {
