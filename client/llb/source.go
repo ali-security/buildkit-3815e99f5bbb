@@ -255,6 +255,14 @@ func Git(url, ref string, opts ...GitOption) State {
 	if remote != nil {
 		url = remote.Remote
 	}
+	if r, subdir, ok := strings.Cut(ref, ":"); ok {
+		subdir = path.Join("/", subdir)
+		subdir = strings.TrimPrefix(subdir, "/")
+		ref = r
+		if subdir != "" {
+			ref += ":" + subdir
+		}
+	}
 
 	var id string
 	if err != nil {
